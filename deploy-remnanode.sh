@@ -527,8 +527,8 @@ phase1_input() {
     info "             (Happ, v2rayNG, podkop/Nikki на mihomo). Рекомендуется."
     info "  2) xhttp — маскировка под HTTP (mode=${XHTTP_MODE}). Устойчив к"
     info "             поведенческому DPI на мобильных сетях РФ."
-    info "  3) both  — оба inbound на одной ноде: tcp:443 (для podkop) +"
-    info "             xhttp:<port>. Подписка отдаёт обе ссылки."
+    info "  3) both  — оба inbound на одной ноде: xhttp:443 +"
+    info "             tcp:<port> (8444). Подписка отдаёт обе ссылки."
     ask "Выбери транспорт (1/2/3) [1]"
     read -r _t </dev/tty
     _t="${_t:-1}"
@@ -542,14 +542,16 @@ phase1_input() {
 
     if [[ "$TRANSPORT" == "both" ]]; then
         echo ""
-        info "tcp занимает 443, для xhttp нужен отдельный порт."
-        info "Менее подозрительно выглядят 2053, 2083, 2096, 8444."
-        ask "Порт для xhttp-inbound [8444]"
+        # Имя XHTTP_PORT историческое: в режиме both это порт TCP Reality
+        # (xhttp стоит на 443). Под этим ключом он лежит в node-info.txt.
+        info "xhttp занимает 443, для TCP Reality нужен отдельный порт."
+        info "Стандарт флота — 8444; менее подозрительно выглядят и 2053, 2083, 2096."
+        ask "Порт для TCP Reality [8444]"
         read -r _p </dev/tty
         [[ -n "$_p" ]] && XHTTP_PORT="$_p"
         if ! [[ "$XHTTP_PORT" =~ ^[0-9]+$ ]] \
             || (( XHTTP_PORT < 1 || XHTTP_PORT > 65535 )); then
-            die "Некорректный порт xhttp (диапазон 1-65535)"
+            die "Некорректный порт TCP Reality (диапазон 1-65535)"
         fi
         if port_reserved "$XHTTP_PORT"; then
             die "Порт $XHTTP_PORT занят нодой (443/80/${SSH_PORT}/${NODE_API_PORT}/${NGINX_FALLBACK_PORT})"
@@ -558,7 +560,7 @@ phase1_input() {
         if [[ ! -f "$STATE_MARKER" ]] && port_listening "$XHTTP_PORT"; then
             die "На порту $XHTTP_PORT уже кто-то слушает (ss -lntp | grep :$XHTTP_PORT)"
         fi
-        ok "xhttp-порт: $XHTTP_PORT"
+        ok "Порт TCP Reality: $XHTTP_PORT"
     fi
 
     echo ""
@@ -569,7 +571,7 @@ phase1_input() {
     info "  SSH-порт:  $SSH_PORT"
     info "  IP панели: $PANEL_IP"
     info "  Транспорт: $TRANSPORT"
-    [[ "$TRANSPORT" == "both" ]] && info "  xhttp-порт: $XHTTP_PORT"
+    [[ "$TRANSPORT" == "both" ]] && info "  TCP Reality: $XHTTP_PORT (xhttp — 443)"
     info "  SSH-ключ:  ${SSH_PUB_KEY:0:40}..."
     echo ""
     ask "Всё верно? (y/n)"
@@ -2223,8 +2225,8 @@ phase14_ufw() {
     fi
 
     if [[ "$TRANSPORT" == "both" ]]; then
-        ufw allow "${XHTTP_PORT}/tcp" comment "Xray Reality XHTTP"
-        ok "UFW: +${XHTTP_PORT}(xhttp)"
+        ufw allow "${XHTTP_PORT}/tcp" comment "Xray Reality TCP"
+        ok "UFW: +${XHTTP_PORT}(TCP Reality)"
     fi
     ufw --force enable
     ok "UFW: ${SSH_PORT}(SSH) 443(Xray) 80(HTTP) ${NODE_API_PORT}(API, ограничен)"
