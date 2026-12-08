@@ -158,8 +158,12 @@ readonly NODE_TZ="${NODE_TZ:-Europe/Moscow}"
 # работали, при том что все проверки на сервере были зелёными, а диагностика
 # ушла на часы. Multicast и зарезервированные диапазоны тоже убраны — они
 # ничего не защищают, а риск добавляют. Здесь только то, ради чего правило и
-# существует: cloud-metadata, внутренние сети хостера, loopback самой ноды.
-readonly PRIVATE_CIDRS='"169.254.0.0/16","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8","fc00::/7","fe80::/10"'
+# существует: cloud-metadata, внутренние сети хостера (включая CGNAT
+# 100.64.0.0/10 — в нём живут и сети хостеров, и Tailscale), loopback самой
+# ноды. Собственные публичные адреса ноды добавляет phase9: через них клиент
+# VPN достаёт 2222, 9100 и sshd, потому что коннект к своему IP идёт через lo
+# мимо UFW (аудит 08.12.2026).
+readonly PRIVATE_CIDRS='"169.254.0.0/16","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10","127.0.0.0/8","fc00::/7","fe80::/10"'
 
 # DNS для резолва на ноде. Нефильтрующий: фильтрующий сторонний резолвер, во-первых,
 # делает передачу доменных запросов клиентов третьей стороне раскрываемым фактом
@@ -1525,6 +1529,16 @@ $(build_inbound "${NODE_NAME}_xhttp" 443 xhttp)"
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
     local PROFILE="${OPT_DIR}/config-profile.json"
+    # Свои публичные адреса — к приватным сетям: коннект ноды к самой себе
+    # идёт через lo, UFW его не видит, и клиент получил бы 2222/9100/sshd.
+    local BLOCK_CIDRS="$PRIVATE_CIDRS" own_ip
+    if valid_ipv4 "${SERVER_IP:-}"; then
+        BLOCK_CIDRS+=",\"${SERVER_IP}/32\""
+    fi
+    while read -r own_ip; do
+        if [[ -n "$own_ip" ]]; then BLOCK_CIDRS+=",\"${own_ip}/128\""; fi
+    done < <(ip -6 -o addr show scope global 2>/dev/null \
+        | awk '{split($4, a, "/"); print a[1]}' | sort -u || true)
     # Последнее правило routing — BLOCK приватных сетей, а не DIRECT. DIRECT —
     # это freedom-outbound: нода САМА шла по адресу, который ей передал клиент,
     # то есть 169.254.169.254 (cloud-metadata хостера), внутренняя сеть
@@ -1546,7 +1560,7 @@ ${INBOUNDS}
   "routing": {
     "domainStrategy": "IPIfNonMatch",
     "rules": [
-      {"type":"field","ip":[${PRIVATE_CIDRS}],"outboundTag":"BLOCK"},
+      {"type":"field","ip":[${BLOCK_CIDRS}],"outboundTag":"BLOCK"},
       {"type":"field","network":"udp","port":"443","outboundTag":"BLOCK"},
       {"type":"field","protocol":["bittorrent"],"outboundTag":"BLOCK"},
       {"type":"field","domain":["domain:doubleclick.net","domain:googlesyndication.com","domain:googleadservices.com","domain:google-analytics.com","domain:analytics.yandex.ru","domain:mc.yandex.ru"],"outboundTag":"BLOCK"},

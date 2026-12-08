@@ -143,6 +143,15 @@ if [[ -f "$PROFILE" ]] && command -v jq >/dev/null 2>&1; then
     elif jq -e '.routing.rules[] | select(.outboundTag == "BLOCK") | select((.ip // []) | index("169.254.0.0/16"))' \
             "$PROFILE" >/dev/null 2>&1; then
         pass "приватные сети (включая 169.254/16) блокируются"
+        # С аудита 08.12.2026 в блок входят CGNAT и собственный адрес ноды:
+        # коннект к своему IP идёт через lo мимо UFW (2222, 9100, sshd).
+        SERVER_IP=$(awk -F= '/^SERVER_IP=/{print $2; exit}' "${OPT_DIR}/node-info.txt" 2>/dev/null || true)
+        for cidr in "100.64.0.0/10" ${SERVER_IP:+"${SERVER_IP}/32"}; do
+            if ! jq -e --arg c "$cidr" '.routing.rules[] | select(.outboundTag == "BLOCK") | select((.ip // []) | index($c))' \
+                    "$PROFILE" >/dev/null 2>&1; then
+                warn "в BLOCK нет ${cidr} — клиент VPN достаёт сервисы ноды; добавь в Config Profile панели"
+            fi
+        done
     else
         warn "в ${PROFILE} не нашёл правила BLOCK для приватных сетей — проверь панель"
     fi
