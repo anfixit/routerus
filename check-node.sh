@@ -288,12 +288,14 @@ if [[ -n "$DOMAIN" && -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]]; the
     else
         fail "сертификат ИСТЁК (${ENDDATE}) — fallback отдаёт невалидный cert, проббер видит аномалию"
     fi
-    # Продление без пересоздания контейнера бесполезно: live/ — симлинк,
-    # docker пинует старый inode и нода продолжает отдавать прежний файл.
-    if [[ -x /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh ]]; then
-        pass "renewal-hook на месте (пересоздаёт ноду при продлении)"
+    # Сертификат читает только nginx (fallback) — после продления ему нужен
+    # reload. Пересоздавать контейнер незачем: это рвёт соединения клиентов.
+    if [[ ! -x /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh ]]; then
+        warn "нет renewal-hook — после продления nginx будет отдавать старый сертификат"
+    elif grep -q 'force-recreate' /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh; then
+        warn "renewal-hook пересоздаёт контейнер при продлении — рвёт соединения; заменит update-node.sh (6b)"
     else
-        warn "нет renewal-hook — после продления нода будет отдавать старый сертификат"
+        pass "renewal-hook на месте (reload nginx при продлении)"
     fi
     # Хуки «systemctl stop nginx» из standalone-времён: с webroot они гасят
     # nginx ровно перед проверкой Let's Encrypt, и продление падает каждый день.

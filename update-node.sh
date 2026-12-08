@@ -673,19 +673,18 @@ EOF
     fi
     if nginx -t >/dev/null 2>&1; then run systemctl reload nginx; else warn "nginx -t не прошёл — проверь конфиг руками"; fi
     HOOK=$LE/renewal-hooks/deploy/remnanode.sh
-    if [[ ! -x "$HOOK" ]] || ! grep -q 'grep -q letsencrypt' "$HOOK"; then
+    # Прежний хук делал --force-recreate при каждом продлении и рвал соединения
+    # клиентов; сертификат читает только nginx, ему хватает reload.
+    if [[ ! -x "$HOOK" ]] || grep -q 'force-recreate' "$HOOK"; then
         run mkdir -p "$(dirname "$HOOK")"
         if (( ! DRY_RUN )); then
             cat > "$HOOK" << 'EOF'
 #!/bin/bash
 systemctl reload nginx
-if grep -q letsencrypt /opt/remnanode/docker-compose.yml 2>/dev/null; then
-    cd /opt/remnanode && docker compose up -d --force-recreate
-fi
 EOF
             chmod +x "$HOOK"
         fi
-        ok "renewal-hook: reload nginx, recreate ноды только при монтировании letsencrypt"
+        ok "renewal-hook: только reload nginx, контейнер не пересоздаётся"
         note "renewal-hook на месте"
     else
         skip "renewal-hook на месте"

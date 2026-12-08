@@ -37,8 +37,8 @@
 #     продление годами падало с Connection refused. Теперь фаза 6 снимает эти
 #     хуки везде, переводит сертификаты с плагина nginx на webroot и возвращает
 #     nginx под systemd (плагин поднимал его мимо systemd).
-#   - Renewal-hook пересоздаёт контейнер только если compose монтирует
-#     letsencrypt; когда TLS терминирует nginx, достаточно reload.
+#   - Renewal-hook только перечитывает nginx: сертификат читает лишь он
+#     (fallback), Xray работает на Reality и файла не касается (аудит 08.12.2026).
 #   - update-node.sh накатывает то же на живой флот; check-node.sh ловит
 #     хуки-убийцы, 301 вместо ACME-пути и упавший certbot.service.
 # Changelog v3.11:
@@ -973,7 +973,7 @@ RDEOF
     fi
     fix_renewal_config
     systemctl enable certbot.timer 2>/dev/null || true
-    ok "Автопродление SSL: webroot (recreate ноды — renewal-hook из фазы 11)"
+    ok "Автопродление SSL: webroot (reload nginx — renewal-hook из фазы 11)"
 }
 
 # Наследие нод, поднятых до v3.7 (standalone): хуки «systemctl stop nginx» в
@@ -2018,24 +2018,20 @@ DCEOF
         docker logs remnawave-node --tail 20 2>&1 || true
     fi
 
-    # Renewal-hook: после продления сертификата пересоздаём ноду, чтобы Xray/node
-    # подхватили новый файл. live/ — симлинк, docker пинует старый inode при
-    # маунте, поэтому нужен именно --force-recreate, а не restart.
+    # Renewal-hook: после продления сертификата перечитываем nginx — сертификат
+    # читает только он (fallback-сайт). Xray работает на Reality, файла не
+    # касается, поэтому контейнер НЕ пересоздаём: прежний хук делал
+    # --force-recreate при каждом продлении (раз в ~60 дней на каждой ноде) и
+    # рвал все соединения клиентов ради файла, который нода не читает.
     # ПРИМЕЧАНИЕ: certbot запускает deploy-хук только при renew, НЕ при первичной
-    # выдаче. Для первого деплоя ноду уже поднял этот же phase11 выше — ок.
+    # выдаче. Для первого деплоя nginx уже настроен фазой выше — ок.
     mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-    # Пересоздаём только если контейнер вообще монтирует letsencrypt: на нодах,
-    # где TLS терминирует nginx, а Xray слушает без сертификата, рвать
-    # соединения ради файла, который он не читает, незачем.
-    cat > /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh << RHEOF
+    cat > /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh << 'RHEOF'
 #!/bin/bash
 systemctl reload nginx
-if grep -q letsencrypt ${OPT_DIR}/docker-compose.yml 2>/dev/null; then
-    cd ${OPT_DIR} && docker compose up -d --force-recreate
-fi
 RHEOF
     chmod +x /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh
-    ok "Renewal-hook: recreate ноды при продлении сертификата"
+    ok "Renewal-hook: reload nginx при продлении сертификата"
 }
 
 phase12_maintenance() {
