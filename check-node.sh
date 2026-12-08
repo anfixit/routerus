@@ -17,6 +17,8 @@ readonly OPT_DIR="/opt/remnanode"
 readonly NODE_API_PORT=2222
 readonly NGINX_FALLBACK_PORT=8443
 readonly BESZEL_PORT=45876
+# Пин образа ноды — тот же, что REMNANODE_IMAGE_DEFAULT в deploy-remnanode.sh.
+readonly EXPECTED_NODE_IMAGE="${EXPECTED_NODE_IMAGE:-remnawave/node:3.4.1}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BLUE='\033[0;34m'; CYAN='\033[0;36m'; NC='\033[0m'
@@ -141,6 +143,15 @@ if [[ -f "$PROFILE" ]] && command -v jq >/dev/null 2>&1; then
     elif jq -e '.routing.rules[] | select(.outboundTag == "BLOCK") | select((.ip // []) | index("169.254.0.0/16"))' \
             "$PROFILE" >/dev/null 2>&1; then
         pass "приватные сети (включая 169.254/16) блокируются"
+        # С аудита 08.12.2026 в блок входят CGNAT и собственный адрес ноды:
+        # коннект к своему IP идёт через lo мимо UFW (2222, 9100, sshd).
+        SERVER_IP=$(awk -F= '/^SERVER_IP=/{print $2; exit}' "${OPT_DIR}/node-info.txt" 2>/dev/null || true)
+        for cidr in "100.64.0.0/10" ${SERVER_IP:+"${SERVER_IP}/32"}; do
+            if ! jq -e --arg c "$cidr" '.routing.rules[] | select(.outboundTag == "BLOCK") | select((.ip // []) | index($c))' \
+                    "$PROFILE" >/dev/null 2>&1; then
+                warn "в BLOCK нет ${cidr} — клиент VPN достаёт сервисы ноды; добавь в Config Profile панели"
+            fi
+        done
     else
         warn "в ${PROFILE} не нашёл правила BLOCK для приватных сетей — проверь панель"
     fi
@@ -286,12 +297,14 @@ if [[ -n "$DOMAIN" && -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]]; the
     else
         fail "сертификат ИСТЁК (${ENDDATE}) — fallback отдаёт невалидный cert, проббер видит аномалию"
     fi
-    # Продление без пересоздания контейнера бесполезно: live/ — симлинк,
-    # docker пинует старый inode и нода продолжает отдавать прежний файл.
-    if [[ -x /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh ]]; then
-        pass "renewal-hook на месте (пересоздаёт ноду при продлении)"
+    # Сертификат читает только nginx (fallback) — после продления ему нужен
+    # reload. Пересоздавать контейнер незачем: это рвёт соединения клиентов.
+    if [[ ! -x /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh ]]; then
+        warn "нет renewal-hook — после продления nginx будет отдавать старый сертификат"
+    elif grep -q 'force-recreate' /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh; then
+        warn "renewal-hook пересоздаёт контейнер при продлении — рвёт соединения; заменит update-node.sh (6b)"
     else
-        warn "нет renewal-hook — после продления нода будет отдавать старый сертификат"
+        pass "renewal-hook на месте (reload nginx при продлении)"
     fi
     # Хуки «systemctl stop nginx» из standalone-времён: с webroot они гасят
     # nginx ровно перед проверкой Let's Encrypt, и продление падает каждый день.
@@ -441,8 +454,18 @@ if [[ -f /etc/systemd/journald.conf.d/remnanode.conf ]]; then
 else
     warn "journald без потолка ($(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[MG]' | head -1) занято)"
 fi
-if grep -qsE 'image:\s*remnawave/node:latest' "${OPT_DIR}/docker-compose.yml"; then
-    warn "образ ноды :latest — README велит пинить версию (REMNANODE_IMAGE)"
+# Любой тег, кроме пина флота, — повод посмотреть: :latest (или образ без тега)
+# первым же pull поставит непроверенное ядро — 08.12.2026 это 3.4.6, на котором
+# sing-box-клиенты не проходят Reality. Пин переопределяется EXPECTED_NODE_IMAGE.
+NODE_IMAGE=$(awk '/^[[:space:]]*image:[[:space:]]*/{print $2; exit}' "${OPT_DIR}/docker-compose.yml" 2>/dev/null || true)
+if [[ -z "$NODE_IMAGE" ]]; then
+    warn "не нашёл image: в ${OPT_DIR}/docker-compose.yml"
+elif [[ "$NODE_IMAGE" == *:latest || "${NODE_IMAGE##*/}" != *:* ]]; then
+    fail "образ ноды ${NODE_IMAGE} без пина — pull поставит непроверенное ядро; нужен ${EXPECTED_NODE_IMAGE}"
+elif [[ "$NODE_IMAGE" != "$EXPECTED_NODE_IMAGE" ]]; then
+    warn "образ ноды ${NODE_IMAGE}, стандарт флота ${EXPECTED_NODE_IMAGE}"
+else
+    pass "образ ноды ${NODE_IMAGE}"
 fi
 [[ -f /var/run/reboot-required ]] && info "ядро обновлено, ждёт перезагрузки"
 DISK=$(df -h / | awk 'NR==2{print $5}' | tr -d '%')

@@ -1,7 +1,7 @@
 """Заводит новую ноду в панели Remnawave одним прогоном.
 
 Аргументы: KEY URL ИМЯ IP СТРАНА ДОМЕН НОМЕР_В_СТРАНЕ ФАЙЛ_ПРОФИЛЯ ПРОВАЙДЕР ДАТА_ОПЛАТЫ [NODE_PORT] [SNI]
-Пример: panel-new-node.py $K $U toolvps-nl 31.77.100.91 NL tool-nl.ru 3 profile.json ToolVPS 2026-10-05
+Пример: panel-new-node.py $K $U hoster-nl 203.0.113.10 NL nl.example.com 3 profile.json Hoster 2026-10-05
 
 Сквад берётся по имени из переменной SQUAD_NAME (по умолчанию Default-Squad).
 Шаги: профиль из JSON ноды → нода → SECRET_KEY (печатается в stdout последним) →

@@ -37,8 +37,8 @@
 #     продление годами падало с Connection refused. Теперь фаза 6 снимает эти
 #     хуки везде, переводит сертификаты с плагина nginx на webroot и возвращает
 #     nginx под systemd (плагин поднимал его мимо systemd).
-#   - Renewal-hook пересоздаёт контейнер только если compose монтирует
-#     letsencrypt; когда TLS терминирует nginx, достаточно reload.
+#   - Renewal-hook только перечитывает nginx: сертификат читает лишь он
+#     (fallback), Xray работает на Reality и файла не касается (аудит 08.12.2026).
 #   - update-node.sh накатывает то же на живой флот; check-node.sh ловит
 #     хуки-убийцы, 301 вместо ACME-пути и упавший certbot.service.
 # Changelog v3.11:
@@ -127,6 +127,7 @@ set -Eeuo pipefail
 readonly SCRIPT_VERSION="3.13"
 readonly LOG_FILE="/var/log/deploy-remnanode.log"
 readonly NODE_API_PORT=2222
+readonly SQUAD_NAME="${SQUAD_NAME:-Default-Squad}"
 readonly NGINX_FALLBACK_PORT=8443
 readonly WEBROOT="/var/www/html"
 readonly OPT_DIR="/opt/remnanode"
@@ -157,8 +158,12 @@ readonly NODE_TZ="${NODE_TZ:-Europe/Moscow}"
 # работали, при том что все проверки на сервере были зелёными, а диагностика
 # ушла на часы. Multicast и зарезервированные диапазоны тоже убраны — они
 # ничего не защищают, а риск добавляют. Здесь только то, ради чего правило и
-# существует: cloud-metadata, внутренние сети хостера, loopback самой ноды.
-readonly PRIVATE_CIDRS='"169.254.0.0/16","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8","fc00::/7","fe80::/10"'
+# существует: cloud-metadata, внутренние сети хостера (включая CGNAT
+# 100.64.0.0/10 — в нём живут и сети хостеров, и Tailscale), loopback самой
+# ноды. Собственные публичные адреса ноды добавляет phase9: через них клиент
+# VPN достаёт 2222, 9100 и sshd, потому что коннект к своему IP идёт через lo
+# мимо UFW (аудит 08.12.2026).
+readonly PRIVATE_CIDRS='"169.254.0.0/16","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10","127.0.0.0/8","fc00::/7","fe80::/10"'
 
 # DNS для резолва на ноде. Нефильтрующий: фильтрующий сторонний резолвер, во-первых,
 # делает передачу доменных запросов клиентов третьей стороне раскрываемым фактом
@@ -171,9 +176,11 @@ readonly DNS_SERVER="${DNS_SERVER:-https://1.1.1.1/dns-query}"
 readonly XRAY_KEYGEN_IMAGE="${XRAY_KEYGEN_IMAGE:-ghcr.io/xtls/xray-core:latest}"
 
 # Образ ноды. Пустой = взять тег из существующего compose (ре-запуск не должен
-# молча апгрейдить ядро на живой ноде), при первичной установке — :latest.
+# молча апгрейдить ядро на живой ноде), при первичной установке — пин флота.
+# НЕ :latest: 08.12.2026 :latest = 3.4.6, и на нём sing-box-клиенты не проходят
+# Reality. Стандарт флота — 3.4.1; менять пин только после проверки клиентами.
 REMNANODE_IMAGE="${REMNANODE_IMAGE:-}"
-readonly REMNANODE_IMAGE_DEFAULT="remnawave/node:latest"
+readonly REMNANODE_IMAGE_DEFAULT="remnawave/node:3.4.1"
 
 # Email для Let's Encrypt (пустой → регистрация без email).
 readonly CERTBOT_EMAIL="${CERTBOT_EMAIL:-}"
@@ -288,6 +295,13 @@ port_listening() {
     ss -lntH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${1}\$"
 }
 
+port_owned_by_node() {
+    # 0, если порт держит Xray самой ноды (rw-core в remnawave/node, xray у
+    # старых). Так ре-запуск после сбоя, когда контейнер уже поднялся, а маркер
+    # .deployed ещё не поставлен, не принимает свою же ноду за чужой сервис.
+    grep -qE 'rw-core|xray' <<< "$(ss -lntpH 2>/dev/null | awk -v p="[:.]${1}\$" '$4 ~ p')"
+}
+
 port_owned_by_sshd() {
     # 0, если порт слушает именно sshd. Нужно, чтобы оператор мог осознанно
     # оставить текущий порт SSH: занятость им самим — не повод отказывать.
@@ -353,10 +367,14 @@ phase0_checks() {
     # На первичной установке 443 должен быть свободен: иначе Xray внутри
     # контейнера тихо упадёт на bind. На ре-запуске порт держит сама нода.
     if [[ ! -f "$STATE_MARKER" ]]; then
-        if port_listening 443; then
+        if port_owned_by_node 443; then
+            warn "443 держит remnawave-node, а маркера ${STATE_MARKER} нет —"
+            warn "прошлый запуск, видимо, оборвался. Продолжаю как повторный."
+        elif port_listening 443; then
             die "Порт 443 уже занят другим процессом (ss -lntp | grep :443). Освободи его."
+        else
+            ok "Порт 443 свободен"
         fi
-        ok "Порт 443 свободен"
     fi
     echo ""
     echo -e "${GREEN}  deploy-remnanode.sh v${SCRIPT_VERSION}${NC}"
@@ -524,8 +542,8 @@ phase1_input() {
     info "             (Happ, v2rayNG, podkop/Nikki на mihomo). Рекомендуется."
     info "  2) xhttp — маскировка под HTTP (mode=${XHTTP_MODE}). Устойчив к"
     info "             поведенческому DPI на мобильных сетях РФ."
-    info "  3) both  — оба inbound на одной ноде: tcp:443 (для podkop) +"
-    info "             xhttp:<port>. Подписка отдаёт обе ссылки."
+    info "  3) both  — оба inbound на одной ноде: xhttp:443 +"
+    info "             tcp:<port> (8444). Подписка отдаёт обе ссылки."
     ask "Выбери транспорт (1/2/3) [1]"
     read -r _t </dev/tty
     _t="${_t:-1}"
@@ -539,23 +557,26 @@ phase1_input() {
 
     if [[ "$TRANSPORT" == "both" ]]; then
         echo ""
-        info "tcp занимает 443, для xhttp нужен отдельный порт."
-        info "Менее подозрительно выглядят 2053, 2083, 2096, 8444."
-        ask "Порт для xhttp-inbound [8444]"
+        # Имя XHTTP_PORT историческое: в режиме both это порт TCP Reality
+        # (xhttp стоит на 443). Под этим ключом он лежит в node-info.txt.
+        info "xhttp занимает 443, для TCP Reality нужен отдельный порт."
+        info "Стандарт флота — 8444; менее подозрительно выглядят и 2053, 2083, 2096."
+        ask "Порт для TCP Reality [8444]"
         read -r _p </dev/tty
         [[ -n "$_p" ]] && XHTTP_PORT="$_p"
         if ! [[ "$XHTTP_PORT" =~ ^[0-9]+$ ]] \
             || (( XHTTP_PORT < 1 || XHTTP_PORT > 65535 )); then
-            die "Некорректный порт xhttp (диапазон 1-65535)"
+            die "Некорректный порт TCP Reality (диапазон 1-65535)"
         fi
         if port_reserved "$XHTTP_PORT"; then
             die "Порт $XHTTP_PORT занят нодой (443/80/${SSH_PORT}/${NODE_API_PORT}/${NGINX_FALLBACK_PORT})"
         fi
         # Список зарезервированного не покрывает чужие сервисы на хосте (L-10).
-        if [[ ! -f "$STATE_MARKER" ]] && port_listening "$XHTTP_PORT"; then
+        if [[ ! -f "$STATE_MARKER" ]] && port_listening "$XHTTP_PORT" \
+                && ! port_owned_by_node "$XHTTP_PORT"; then
             die "На порту $XHTTP_PORT уже кто-то слушает (ss -lntp | grep :$XHTTP_PORT)"
         fi
-        ok "xhttp-порт: $XHTTP_PORT"
+        ok "Порт TCP Reality: $XHTTP_PORT"
     fi
 
     echo ""
@@ -566,7 +587,7 @@ phase1_input() {
     info "  SSH-порт:  $SSH_PORT"
     info "  IP панели: $PANEL_IP"
     info "  Транспорт: $TRANSPORT"
-    [[ "$TRANSPORT" == "both" ]] && info "  xhttp-порт: $XHTTP_PORT"
+    [[ "$TRANSPORT" == "both" ]] && info "  TCP Reality: $XHTTP_PORT (xhttp — 443)"
     info "  SSH-ключ:  ${SSH_PUB_KEY:0:40}..."
     echo ""
     ask "Всё верно? (y/n)"
@@ -645,6 +666,9 @@ phase2_deps() {
 
     # Проверяльщик кладём сразу: в конце установки он предлагается одним
     # вопросом, и отправлять человека за ним в интернет в этот момент — лишнее.
+    # Каталог создаём здесь же: на первичной установке его ещё нет (фаза 9
+    # впереди), и wget -O в несуществующий каталог молча проваливался.
+    mkdir -p "$OPT_DIR"
     if wget -q -O "${OPT_DIR}/check-node.sh" "${REPO_RAW}/check-node.sh" 2>/dev/null; then
         chmod 700 "${OPT_DIR}/check-node.sh"
         ok "check-node.sh скачан: ${OPT_DIR}/check-node.sh"
@@ -970,7 +994,7 @@ RDEOF
     fi
     fix_renewal_config
     systemctl enable certbot.timer 2>/dev/null || true
-    ok "Автопродление SSL: webroot (recreate ноды — renewal-hook из фазы 11)"
+    ok "Автопродление SSL: webroot (reload nginx — renewal-hook из фазы 11)"
 }
 
 # Наследие нод, поднятых до v3.7 (standalone): хуки «systemctl stop nginx» в
@@ -1520,6 +1544,16 @@ $(build_inbound "${NODE_NAME}_xhttp" 443 xhttp)"
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
     local PROFILE="${OPT_DIR}/config-profile.json"
+    # Свои публичные адреса — к приватным сетям: коннект ноды к самой себе
+    # идёт через lo, UFW его не видит, и клиент получил бы 2222/9100/sshd.
+    local BLOCK_CIDRS="$PRIVATE_CIDRS" own_ip
+    if valid_ipv4 "${SERVER_IP:-}"; then
+        BLOCK_CIDRS+=",\"${SERVER_IP}/32\""
+    fi
+    while read -r own_ip; do
+        if [[ -n "$own_ip" ]]; then BLOCK_CIDRS+=",\"${own_ip}/128\""; fi
+    done < <(ip -6 -o addr show scope global 2>/dev/null \
+        | awk '{split($4, a, "/"); print a[1]}' | sort -u || true)
     # Последнее правило routing — BLOCK приватных сетей, а не DIRECT. DIRECT —
     # это freedom-outbound: нода САМА шла по адресу, который ей передал клиент,
     # то есть 169.254.169.254 (cloud-metadata хостера), внутренняя сеть
@@ -1541,7 +1575,7 @@ ${INBOUNDS}
   "routing": {
     "domainStrategy": "IPIfNonMatch",
     "rules": [
-      {"type":"field","ip":[${PRIVATE_CIDRS}],"outboundTag":"BLOCK"},
+      {"type":"field","ip":[${BLOCK_CIDRS}],"outboundTag":"BLOCK"},
       {"type":"field","network":"udp","port":"443","outboundTag":"BLOCK"},
       {"type":"field","protocol":["bittorrent"],"outboundTag":"BLOCK"},
       {"type":"field","domain":["domain:doubleclick.net","domain:googlesyndication.com","domain:googleadservices.com","domain:google-analytics.com","domain:analytics.yandex.ru","domain:mc.yandex.ru"],"outboundTag":"BLOCK"},
@@ -1607,8 +1641,11 @@ host_block() {
     # Код страны: для имён «хостер-страна» (toolvps-nl, satx-de-1) берём
     # двухбуквенный кусок после дефиса, для старых «DE_natty_narwhal» — префикс.
     local cc
-    cc=$(echo "${NODE_NAME}" | grep -oE -- '-[A-Za-z]{2}(-[0-9]+)?$' | grep -oE '[A-Za-z]{2}' | head -1)
-    [[ -z "$cc" ]] && cc=$(echo "${NODE_NAME}" | grep -oE '^[A-Za-z]{2}')
+    # `|| true` обязателен: под `set -Eeuo pipefail` grep без совпадения роняет
+    # весь скрипт. Путь с именем вида «DE_natty_narwhal» до 23.09.2026 ни разу
+    # не выполнялся — все ноды звались «хостер-страна», и первый grep совпадал.
+    cc=$(echo "${NODE_NAME}" | grep -oE -- '-[A-Za-z]{2}(-[0-9]+)?$' | grep -oE '[A-Za-z]{2}' | head -1 || true)
+    [[ -z "$cc" ]] && cc=$(echo "${NODE_NAME}" | grep -oE '^[A-Za-z]{2}' || true)
     cc=$(echo "$cc" | tr '[:lower:]' '[:upper:]')
     # На флоте значок привязан к транспорту, а не к порту: TCP Reality всегда
     # «лучше с мобильного 🌐» (тег CC_MOB), XHTTP всегда «лучше с Wi-Fi и ПК 🛜»
@@ -1729,7 +1766,7 @@ PSEOF
    настройки, поменяв адрес, порт и inbound. Так поля не
    разъедутся.
 
-ШАГ 4. Internal Squads -> Default-Squad
+ШАГ 4. Internal Squads -> ${SQUAD_NAME}
 ------------------------------------------------------------
    Добавь инбаунды: $(inbound_list)
 
@@ -1793,7 +1830,7 @@ phase10_panel() {
     info "Ниже — JSON целиком. Скопируй его и вставь в панель."
     info "Он же лежит на ноде: ${OPT_DIR}/config-profile.json"
     echo ""
-    echo -e "${GREEN}$(cat "${OPT_DIR}/config-profile.json")${NC}"
+    cat "${OPT_DIR}/config-profile.json" >/dev/tty
     echo ""
     info "После сохранения в профиле должно быть $(host_count) inbound:"
     info "    $(inbound_list)"
@@ -1818,7 +1855,10 @@ phase10_panel() {
     SECRET_KEY=""
     if [[ -f "${OPT_DIR}/.env" ]] && grep -q '^SECRET_KEY=' "${OPT_DIR}/.env"; then
         local existing
-        existing=$(awk -F= '/^SECRET_KEY=/{print $2; exit}' "${OPT_DIR}/.env")
+        # Только cut -f2-: SECRET_KEY — base64 с паддингом «=» на конце, а
+        # awk -F= отрезал его, и ответ по умолчанию «y» записывал в .env
+        # обрезанный ключ — нода отрывалась от панели.
+        existing=$(grep -m1 '^SECRET_KEY=' "${OPT_DIR}/.env" | cut -d= -f2-)
         if [[ -n "$existing" ]]; then
             ask "Найден SECRET_KEY в .env. Использовать его? (y/n) [y]"
             read -r _use </dev/tty
@@ -1831,7 +1871,8 @@ phase10_panel() {
     if [[ -z "$SECRET_KEY" ]]; then
         info "Сохрани ноду и скопируй SECRET_KEY."
         ask "SECRET_KEY из панели"
-        read -r SECRET_KEY </dev/tty
+        read -rs SECRET_KEY </dev/tty
+        echo "" >/dev/tty
         [[ -n "$SECRET_KEY" ]] || die "SECRET_KEY не может быть пустым"
         ok "SECRET_KEY принят"
     fi
@@ -1883,7 +1924,7 @@ phase15_panel_finish() {
     info "поменяв адрес, порт и inbound. Так поля не разъедутся."
     gotovo "Хосты созданы?"
 
-    shag 5 "Internal Squads → Default-Squad"
+    shag 5 "Internal Squads → ${SQUAD_NAME}"
     echo ""
     info "Добавь инбаунды: $(inbound_list)"
     echo ""
@@ -1938,6 +1979,17 @@ ENVEOF
         image=$(awk '/^[[:space:]]*image:[[:space:]]*/{print $2; exit}' \
             "${OPT_DIR}/docker-compose.yml" 2>/dev/null || true)
         [[ -n "$image" ]] && info "Образ взят из существующего compose: ${image}"
+        # Ноды, введённые старыми версиями скрипта, стоят на :latest (или без
+        # тега, что то же самое): первый же pull поставил бы непроверенное ядро.
+        if [[ -n "$image" && ( "$image" == *:latest || "${image##*/}" != *:* ) ]]; then
+            warn "В compose образ без пина (${image})."
+            ask "Зафиксировать ${REMNANODE_IMAGE_DEFAULT}? (y/n) [y]"
+            read -r _pin </dev/tty
+            if [[ -z "$_pin" || "$_pin" == "y" ]]; then
+                image="$REMNANODE_IMAGE_DEFAULT"
+                ok "Образ: ${image}"
+            fi
+        fi
     fi
     image="${image:-$REMNANODE_IMAGE_DEFAULT}"
 
@@ -1996,25 +2048,25 @@ DCEOF
         warn "Контейнер не поднялся за ~30с! Логи:"
         docker logs remnawave-node --tail 20 2>&1 || true
     fi
+    # Маркер — сразу после запуска ноды, а не в последней фазе: с этого момента
+    # на сервере живой VPN, и ре-запуск после сбоя в фазах 12–16 обязан вести
+    # себя как повторный (без apt upgrade и ufw reset, без «443 занят»).
+    touch "$STATE_MARKER"
 
-    # Renewal-hook: после продления сертификата пересоздаём ноду, чтобы Xray/node
-    # подхватили новый файл. live/ — симлинк, docker пинует старый inode при
-    # маунте, поэтому нужен именно --force-recreate, а не restart.
+    # Renewal-hook: после продления сертификата перечитываем nginx — сертификат
+    # читает только он (fallback-сайт). Xray работает на Reality, файла не
+    # касается, поэтому контейнер НЕ пересоздаём: прежний хук делал
+    # --force-recreate при каждом продлении (раз в ~60 дней на каждой ноде) и
+    # рвал все соединения клиентов ради файла, который нода не читает.
     # ПРИМЕЧАНИЕ: certbot запускает deploy-хук только при renew, НЕ при первичной
-    # выдаче. Для первого деплоя ноду уже поднял этот же phase11 выше — ок.
+    # выдаче. Для первого деплоя nginx уже настроен фазой выше — ок.
     mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-    # Пересоздаём только если контейнер вообще монтирует letsencrypt: на нодах,
-    # где TLS терминирует nginx, а Xray слушает без сертификата, рвать
-    # соединения ради файла, который он не читает, незачем.
-    cat > /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh << RHEOF
+    cat > /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh << 'RHEOF'
 #!/bin/bash
 systemctl reload nginx
-if grep -q letsencrypt ${OPT_DIR}/docker-compose.yml 2>/dev/null; then
-    cd ${OPT_DIR} && docker compose up -d --force-recreate
-fi
 RHEOF
     chmod +x /etc/letsencrypt/renewal-hooks/deploy/remnanode.sh
-    ok "Renewal-hook: recreate ноды при продлении сертификата"
+    ok "Renewal-hook: reload nginx при продлении сертификата"
 }
 
 phase12_maintenance() {
@@ -2206,8 +2258,8 @@ phase14_ufw() {
     fi
 
     if [[ "$TRANSPORT" == "both" ]]; then
-        ufw allow "${XHTTP_PORT}/tcp" comment "Xray Reality XHTTP"
-        ok "UFW: +${XHTTP_PORT}(xhttp)"
+        ufw allow "${XHTTP_PORT}/tcp" comment "Xray Reality TCP"
+        ok "UFW: +${XHTTP_PORT}(TCP Reality)"
     fi
     ufw --force enable
     ok "UFW: ${SSH_PORT}(SSH) 443(Xray) 80(HTTP) ${NODE_API_PORT}(API, ограничен)"
@@ -2240,8 +2292,8 @@ phase14_ufw() {
 
 phase16_summary() {
     title "Фаза 16 / Готово!"
-    # Ставим маркер: следующий запуск на этой ноде пропустит apt upgrade
-    # и не будет сбрасывать UFW.
+    # Маркер уже поставлен в фазе 11; здесь — на случай, если контейнер
+    # запускали руками. Следующий запуск пропустит apt upgrade и ufw reset.
     touch "$STATE_MARKER"
 
     # Шпаргалка по ноде. С рандомным SSH-портом реестр нод обязателен: порт
