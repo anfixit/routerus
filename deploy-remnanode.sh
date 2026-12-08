@@ -1824,7 +1824,10 @@ phase10_panel() {
     SECRET_KEY=""
     if [[ -f "${OPT_DIR}/.env" ]] && grep -q '^SECRET_KEY=' "${OPT_DIR}/.env"; then
         local existing
-        existing=$(awk -F= '/^SECRET_KEY=/{print $2; exit}' "${OPT_DIR}/.env")
+        # Только cut -f2-: SECRET_KEY — base64 с паддингом «=» на конце, а
+        # awk -F= отрезал его, и ответ по умолчанию «y» записывал в .env
+        # обрезанный ключ — нода отрывалась от панели.
+        existing=$(grep -m1 '^SECRET_KEY=' "${OPT_DIR}/.env" | cut -d= -f2-)
         if [[ -n "$existing" ]]; then
             ask "Найден SECRET_KEY в .env. Использовать его? (y/n) [y]"
             read -r _use </dev/tty
