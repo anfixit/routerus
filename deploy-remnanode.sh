@@ -295,6 +295,13 @@ port_listening() {
     ss -lntH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${1}\$"
 }
 
+port_owned_by_node() {
+    # 0, если порт держит Xray самой ноды (rw-core в remnawave/node, xray у
+    # старых). Так ре-запуск после сбоя, когда контейнер уже поднялся, а маркер
+    # .deployed ещё не поставлен, не принимает свою же ноду за чужой сервис.
+    grep -qE 'rw-core|xray' <<< "$(ss -lntpH 2>/dev/null | awk -v p="[:.]${1}\$" '$4 ~ p')"
+}
+
 port_owned_by_sshd() {
     # 0, если порт слушает именно sshd. Нужно, чтобы оператор мог осознанно
     # оставить текущий порт SSH: занятость им самим — не повод отказывать.
@@ -360,10 +367,14 @@ phase0_checks() {
     # На первичной установке 443 должен быть свободен: иначе Xray внутри
     # контейнера тихо упадёт на bind. На ре-запуске порт держит сама нода.
     if [[ ! -f "$STATE_MARKER" ]]; then
-        if port_listening 443; then
+        if port_owned_by_node 443; then
+            warn "443 держит remnawave-node, а маркера ${STATE_MARKER} нет —"
+            warn "прошлый запуск, видимо, оборвался. Продолжаю как повторный."
+        elif port_listening 443; then
             die "Порт 443 уже занят другим процессом (ss -lntp | grep :443). Освободи его."
+        else
+            ok "Порт 443 свободен"
         fi
-        ok "Порт 443 свободен"
     fi
     echo ""
     echo -e "${GREEN}  deploy-remnanode.sh v${SCRIPT_VERSION}${NC}"
@@ -561,7 +572,8 @@ phase1_input() {
             die "Порт $XHTTP_PORT занят нодой (443/80/${SSH_PORT}/${NODE_API_PORT}/${NGINX_FALLBACK_PORT})"
         fi
         # Список зарезервированного не покрывает чужие сервисы на хосте (L-10).
-        if [[ ! -f "$STATE_MARKER" ]] && port_listening "$XHTTP_PORT"; then
+        if [[ ! -f "$STATE_MARKER" ]] && port_listening "$XHTTP_PORT" \
+                && ! port_owned_by_node "$XHTTP_PORT"; then
             die "На порту $XHTTP_PORT уже кто-то слушает (ss -lntp | grep :$XHTTP_PORT)"
         fi
         ok "Порт TCP Reality: $XHTTP_PORT"
@@ -654,6 +666,9 @@ phase2_deps() {
 
     # Проверяльщик кладём сразу: в конце установки он предлагается одним
     # вопросом, и отправлять человека за ним в интернет в этот момент — лишнее.
+    # Каталог создаём здесь же: на первичной установке его ещё нет (фаза 9
+    # впереди), и wget -O в несуществующий каталог молча проваливался.
+    mkdir -p "$OPT_DIR"
     if wget -q -O "${OPT_DIR}/check-node.sh" "${REPO_RAW}/check-node.sh" 2>/dev/null; then
         chmod 700 "${OPT_DIR}/check-node.sh"
         ok "check-node.sh скачан: ${OPT_DIR}/check-node.sh"
@@ -2033,6 +2048,10 @@ DCEOF
         warn "Контейнер не поднялся за ~30с! Логи:"
         docker logs remnawave-node --tail 20 2>&1 || true
     fi
+    # Маркер — сразу после запуска ноды, а не в последней фазе: с этого момента
+    # на сервере живой VPN, и ре-запуск после сбоя в фазах 12–16 обязан вести
+    # себя как повторный (без apt upgrade и ufw reset, без «443 занят»).
+    touch "$STATE_MARKER"
 
     # Renewal-hook: после продления сертификата перечитываем nginx — сертификат
     # читает только он (fallback-сайт). Xray работает на Reality, файла не
@@ -2273,8 +2292,8 @@ phase14_ufw() {
 
 phase16_summary() {
     title "Фаза 16 / Готово!"
-    # Ставим маркер: следующий запуск на этой ноде пропустит apt upgrade
-    # и не будет сбрасывать UFW.
+    # Маркер уже поставлен в фазе 11; здесь — на случай, если контейнер
+    # запускали руками. Следующий запуск пропустит apt upgrade и ufw reset.
     touch "$STATE_MARKER"
 
     # Шпаргалка по ноде. С рандомным SSH-портом реестр нод обязателен: порт
