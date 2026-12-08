@@ -172,9 +172,11 @@ readonly DNS_SERVER="${DNS_SERVER:-https://1.1.1.1/dns-query}"
 readonly XRAY_KEYGEN_IMAGE="${XRAY_KEYGEN_IMAGE:-ghcr.io/xtls/xray-core:latest}"
 
 # Образ ноды. Пустой = взять тег из существующего compose (ре-запуск не должен
-# молча апгрейдить ядро на живой ноде), при первичной установке — :latest.
+# молча апгрейдить ядро на живой ноде), при первичной установке — пин флота.
+# НЕ :latest: 08.12.2026 :latest = 3.4.6, и на нём sing-box-клиенты не проходят
+# Reality. Стандарт флота — 3.4.1; менять пин только после проверки клиентами.
 REMNANODE_IMAGE="${REMNANODE_IMAGE:-}"
-readonly REMNANODE_IMAGE_DEFAULT="remnawave/node:latest"
+readonly REMNANODE_IMAGE_DEFAULT="remnawave/node:3.4.1"
 
 # Email для Let's Encrypt (пустой → регистрация без email).
 readonly CERTBOT_EMAIL="${CERTBOT_EMAIL:-}"
@@ -1943,6 +1945,17 @@ ENVEOF
         image=$(awk '/^[[:space:]]*image:[[:space:]]*/{print $2; exit}' \
             "${OPT_DIR}/docker-compose.yml" 2>/dev/null || true)
         [[ -n "$image" ]] && info "Образ взят из существующего compose: ${image}"
+        # Ноды, введённые старыми версиями скрипта, стоят на :latest (или без
+        # тега, что то же самое): первый же pull поставил бы непроверенное ядро.
+        if [[ -n "$image" && ( "$image" == *:latest || "${image##*/}" != *:* ) ]]; then
+            warn "В compose образ без пина (${image})."
+            ask "Зафиксировать ${REMNANODE_IMAGE_DEFAULT}? (y/n) [y]"
+            read -r _pin </dev/tty
+            if [[ -z "$_pin" || "$_pin" == "y" ]]; then
+                image="$REMNANODE_IMAGE_DEFAULT"
+                ok "Образ: ${image}"
+            fi
+        fi
     fi
     image="${image:-$REMNANODE_IMAGE_DEFAULT}"
 

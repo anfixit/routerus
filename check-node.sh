@@ -17,6 +17,8 @@ readonly OPT_DIR="/opt/remnanode"
 readonly NODE_API_PORT=2222
 readonly NGINX_FALLBACK_PORT=8443
 readonly BESZEL_PORT=45876
+# Пин образа ноды — тот же, что REMNANODE_IMAGE_DEFAULT в deploy-remnanode.sh.
+readonly EXPECTED_NODE_IMAGE="${EXPECTED_NODE_IMAGE:-remnawave/node:3.4.1}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BLUE='\033[0;34m'; CYAN='\033[0;36m'; NC='\033[0m'
@@ -441,8 +443,18 @@ if [[ -f /etc/systemd/journald.conf.d/remnanode.conf ]]; then
 else
     warn "journald без потолка ($(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[MG]' | head -1) занято)"
 fi
-if grep -qsE 'image:\s*remnawave/node:latest' "${OPT_DIR}/docker-compose.yml"; then
-    warn "образ ноды :latest — README велит пинить версию (REMNANODE_IMAGE)"
+# Любой тег, кроме пина флота, — повод посмотреть: :latest (или образ без тега)
+# первым же pull поставит непроверенное ядро — 08.12.2026 это 3.4.6, на котором
+# sing-box-клиенты не проходят Reality. Пин переопределяется EXPECTED_NODE_IMAGE.
+NODE_IMAGE=$(awk '/^[[:space:]]*image:[[:space:]]*/{print $2; exit}' "${OPT_DIR}/docker-compose.yml" 2>/dev/null || true)
+if [[ -z "$NODE_IMAGE" ]]; then
+    warn "не нашёл image: в ${OPT_DIR}/docker-compose.yml"
+elif [[ "$NODE_IMAGE" == *:latest || "${NODE_IMAGE##*/}" != *:* ]]; then
+    fail "образ ноды ${NODE_IMAGE} без пина — pull поставит непроверенное ядро; нужен ${EXPECTED_NODE_IMAGE}"
+elif [[ "$NODE_IMAGE" != "$EXPECTED_NODE_IMAGE" ]]; then
+    warn "образ ноды ${NODE_IMAGE}, стандарт флота ${EXPECTED_NODE_IMAGE}"
+else
+    pass "образ ноды ${NODE_IMAGE}"
 fi
 [[ -f /var/run/reboot-required ]] && info "ядро обновлено, ждёт перезагрузки"
 DISK=$(df -h / | awk 'NR==2{print $5}' | tr -d '%')

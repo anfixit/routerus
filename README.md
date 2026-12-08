@@ -87,7 +87,7 @@ VLESS + Reality, маскирует ноду под легитимный сай�
 | Порт 443      | свободен до установки (Xray слушает напрямую) |
 | Домен         | A-запись указывает на IP сервера              |
 | Remnawave     | Panel 3.3.2+                                   |
-| Node / Xray   | Node 3.3.2+ (Xray-core 26.6.27 в образе)      |
+| Node / Xray   | Node 3.4.1 — пин флота (`:latest` не ставить)  |
 | Права         | root на время установки                       |
 
 ## Быстрый старт
@@ -152,8 +152,9 @@ macOS/Linux (`cat ~/.ssh/id_ed25519.pub`) и Windows
 Опциональные переменные окружения:
 
 ```bash
-# пин образа ноды (по умолчанию remnawave/node:latest)
-REMNANODE_IMAGE=remnawave/node:3.3.2 bash deploy.sh
+# образ ноды (по умолчанию пин флота remnawave/node:3.4.1; :latest не ставить —
+# на 3.4.6 sing-box-клиенты не проходят Reality)
+REMNANODE_IMAGE=remnawave/node:3.4.1 bash deploy.sh
 # пин образа для генерации ключей (по умолчанию :latest)
 XRAY_KEYGEN_IMAGE=ghcr.io/xtls/xray-core:26.6.27 bash deploy.sh
 # email для Let's Encrypt (по умолчанию регистрация без email)
@@ -359,16 +360,23 @@ sudo bash check-node.sh
 (например, Node 3.3.2 → Xray-core 26.6.27) **полная пересборка не нужна** —
 достаточно подтянуть свежий образ. Хардинг, nginx, SSH и ключи не затрагиваются.
 
+Версия всегда фиксируется тегом в строке `image:` файла
+`/opt/remnanode/docker-compose.yml`; стандарт флота — `remnawave/node:3.4.1`.
+Новый тег сначала проверяется на одной ноде клиентами (Happ, v2rayNG и
+sing-box), и только потом идёт на остальные:
+
 ```bash
-cd /opt/remnanode && docker compose pull && docker compose up -d
+cd /opt/remnanode
+sed -i 's|image: remnawave/node:.*|image: remnawave/node:X.Y.Z|' docker-compose.yml
+docker compose pull && docker compose up -d
 ```
 
-Чтобы зафиксировать конкретную версию, поправь строку `image:` в
-`/opt/remnanode/docker-compose.yml`. Ре-запуск `deploy-remnanode.sh` **сохранит
-твой тег**: если переменная `REMNANODE_IMAGE` не задана явно, скрипт читает
-текущее значение из существующего compose. А если образ не пинован
-(`:latest`), он спросит подтверждение перед `pull` — молча апгрейдить ядро на
-живой ноде он не станет.
+**Не ставь `:latest`**: 08.12.2026 под ним 3.4.6, и на нём sing-box-клиенты не
+проходят Reality. Ре-запуск `deploy-remnanode.sh` **сохранит твой тег**: если
+переменная `REMNANODE_IMAGE` не задана явно, скрипт читает текущее значение из
+существующего compose. Если там `:latest` или тега нет, скрипт предложит
+зафиксировать пин флота. `check-node.sh` считает образ без пина ошибкой, а
+любой другой тег, кроме пина, — предупреждением.
 
 > Панель мониторит только API-порт `2222` — нода может показываться «зелёной»
 > при мёртвом VPN-инбаунде. Начиная с v3.10 этот случай ловит watchdog, но
