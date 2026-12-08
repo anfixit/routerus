@@ -127,6 +127,7 @@ set -Eeuo pipefail
 readonly SCRIPT_VERSION="3.13"
 readonly LOG_FILE="/var/log/deploy-remnanode.log"
 readonly NODE_API_PORT=2222
+readonly SQUAD_NAME="${SQUAD_NAME:-Default-Squad}"
 readonly NGINX_FALLBACK_PORT=8443
 readonly WEBROOT="/var/www/html"
 readonly OPT_DIR="/opt/remnanode"
@@ -1607,8 +1608,11 @@ host_block() {
     # Код страны: для имён «хостер-страна» (toolvps-nl, satx-de-1) берём
     # двухбуквенный кусок после дефиса, для старых «DE_natty_narwhal» — префикс.
     local cc
-    cc=$(echo "${NODE_NAME}" | grep -oE -- '-[A-Za-z]{2}(-[0-9]+)?$' | grep -oE '[A-Za-z]{2}' | head -1)
-    [[ -z "$cc" ]] && cc=$(echo "${NODE_NAME}" | grep -oE '^[A-Za-z]{2}')
+    # `|| true` обязателен: под `set -Eeuo pipefail` grep без совпадения роняет
+    # весь скрипт. Путь с именем вида «DE_natty_narwhal» до 23.09.2026 ни разу
+    # не выполнялся — все ноды звались «хостер-страна», и первый grep совпадал.
+    cc=$(echo "${NODE_NAME}" | grep -oE -- '-[A-Za-z]{2}(-[0-9]+)?$' | grep -oE '[A-Za-z]{2}' | head -1 || true)
+    [[ -z "$cc" ]] && cc=$(echo "${NODE_NAME}" | grep -oE '^[A-Za-z]{2}' || true)
     cc=$(echo "$cc" | tr '[:lower:]' '[:upper:]')
     # На флоте значок привязан к транспорту, а не к порту: TCP Reality всегда
     # «лучше с мобильного 🌐» (тег CC_MOB), XHTTP всегда «лучше с Wi-Fi и ПК 🛜»
@@ -1729,7 +1733,7 @@ PSEOF
    настройки, поменяв адрес, порт и inbound. Так поля не
    разъедутся.
 
-ШАГ 4. Internal Squads -> Default-Squad
+ШАГ 4. Internal Squads -> ${SQUAD_NAME}
 ------------------------------------------------------------
    Добавь инбаунды: $(inbound_list)
 
@@ -1793,7 +1797,7 @@ phase10_panel() {
     info "Ниже — JSON целиком. Скопируй его и вставь в панель."
     info "Он же лежит на ноде: ${OPT_DIR}/config-profile.json"
     echo ""
-    echo -e "${GREEN}$(cat "${OPT_DIR}/config-profile.json")${NC}"
+    cat "${OPT_DIR}/config-profile.json" >/dev/tty
     echo ""
     info "После сохранения в профиле должно быть $(host_count) inbound:"
     info "    $(inbound_list)"
@@ -1831,7 +1835,8 @@ phase10_panel() {
     if [[ -z "$SECRET_KEY" ]]; then
         info "Сохрани ноду и скопируй SECRET_KEY."
         ask "SECRET_KEY из панели"
-        read -r SECRET_KEY </dev/tty
+        read -rs SECRET_KEY </dev/tty
+        echo "" >/dev/tty
         [[ -n "$SECRET_KEY" ]] || die "SECRET_KEY не может быть пустым"
         ok "SECRET_KEY принят"
     fi
@@ -1883,7 +1888,7 @@ phase15_panel_finish() {
     info "поменяв адрес, порт и inbound. Так поля не разъедутся."
     gotovo "Хосты созданы?"
 
-    shag 5 "Internal Squads → Default-Squad"
+    shag 5 "Internal Squads → ${SQUAD_NAME}"
     echo ""
     info "Добавь инбаунды: $(inbound_list)"
     echo ""
