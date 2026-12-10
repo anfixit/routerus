@@ -2110,7 +2110,16 @@ Unattended-Upgrade::Allowed-Origins {
 Unattended-Upgrade::Automatic-Reboot "false";
 UUEOF
     systemctl enable unattended-upgrades
-    ok "Автообновления безопасности: дроп-ин 52-remnanode.conf"
+    # unattended-upgrades сам ничего не запускает: его зовут apt-daily(-upgrade).timer.
+    # Образ aeza (ноябрь 2024) маскирует обе службы (→ /dev/null) и выключает
+    # таймеры — на пяти aeza-нодах обновления не шли с весны (найдено 10.12.2026).
+    systemctl unmask apt-daily.service apt-daily-upgrade.service \
+        apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+    if systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; then
+        ok "Автообновления безопасности: дроп-ин 52-remnanode.conf, таймеры apt включены"
+    else
+        warn "Таймеры apt не включились — автообновления не пойдут (systemctl status apt-daily-upgrade.timer)"
+    fi
 
     # Логи ноды росли без ротации (L-4).
     mkdir -p /etc/systemd/journald.conf.d

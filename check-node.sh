@@ -439,6 +439,19 @@ for f in "${OPT_DIR}/keys.txt" "${OPT_DIR}/.env" "${OPT_DIR}/config-profile.json
     fi
 done
 
+# Без таймеров apt-daily unattended-upgrades не запускается никогда; образ aeza
+# маскирует их службы (10.12.2026).
+if grep -q masked <<< "$(systemctl list-unit-files --no-legend apt-daily.service apt-daily-upgrade.service 2>/dev/null)"; then
+    fail "службы apt-daily замаскированы — автообновлений нет (лечит update-node.sh, 5b)"
+elif systemctl is-active --quiet apt-daily-upgrade.timer 2>/dev/null; then
+    pass "автообновления: таймер apt-daily-upgrade работает"
+else
+    fail "таймер apt-daily-upgrade не запущен — автообновлений нет (лечит update-node.sh, 5b)"
+fi
+if [[ -f /var/run/reboot-required ]]; then
+    warn "ждёт перезагрузки: $(tr '\n' ' ' < /var/run/reboot-required.pkgs 2>/dev/null)"
+fi
+
 if systemctl list-unit-files --no-legend 'beszel-agent-update*' 2>/dev/null | grep -c . >/dev/null; then
     warn "остался таймер самообновления Beszel — снимает update-node.sh (3)"
 fi
