@@ -523,6 +523,24 @@ else
     skip "journald ограничен"
 fi
 
+# Автообновления зовут apt-daily(-upgrade).timer. Образ aeza маскирует их службы
+# и выключает таймеры: на пяти aeza-нодах обновления не шли с весны (10.12.2026).
+APT_MASKED=$(systemctl list-unit-files --no-legend apt-daily.service apt-daily-upgrade.service \
+    apt-daily.timer apt-daily-upgrade.timer 2>/dev/null | awk '$2=="masked"{print $1}' | tr '\n' ' ')
+if [[ -n "$APT_MASKED" ]]; then
+    run systemctl unmask ${APT_MASKED} || true
+    ok "сняты маски: ${APT_MASKED}"
+    note "службы apt-daily размаскированы"
+fi
+if ! systemctl is-active --quiet apt-daily-upgrade.timer 2>/dev/null ||
+   ! systemctl is-active --quiet apt-daily.timer 2>/dev/null; then
+    run systemctl enable --now apt-daily.timer apt-daily-upgrade.timer || true
+    ok "таймеры apt включены (автообновления безопасности)"
+    note "таймеры apt-daily включены"
+else
+    skip "таймеры apt работают"
+fi
+
 # =============================================================================
 title "5c / SSH: сокет и хардинг"
 # Сокет-активация игнорирует Port и оживает после apt upgrade openssh-server;
